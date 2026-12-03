@@ -1,0 +1,24 @@
+# Ambientes virtuais e Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# Credenciais locais
+.env
+
+# Dados de execução local, cache SQLite e planilhas geradas
+data/*.db
+data/*.db-shm
+data/*.db-wal
+output/*.xlsx
+output/*.csv
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -8,6 +8,7 @@ import pandas as pd
 from src.cache import PipelineCache
 from src.cleaner import process_and_deduplicate
 from src.config import APP_VERSION, PipelineConfig
+from src.diagnostics import apply_commercial_diagnostics
 from src.enricher import batch_enrich
 from src.exporter import export_leads
 from src.extractor import extract_leads, resolve_source
@@ -97,14 +98,16 @@ def run_pipeline(
     scrape_site_contacts: bool | None = None,
     enable_cnpj_enrichment: bool | None = None,
     config: PipelineConfig | None = None,
+    mode: str = "corporate",
 ) -> pd.DataFrame:
-    """Executa todas as etapas de produção do pipeline B2B e retorna os leads qualificados."""
+    """Executa o pipeline B2B nos modos 'corporate' (e-mail) ou 'local' (diagnóstico + WhatsApp)."""
     cfg = config or PipelineConfig()
     ttl = cfg.cache_ttl_days if cache_ttl_days is None else cache_ttl_days
     catch_all_flag = cfg.allow_catch_all if allow_catch_all is None else allow_catch_all
     scrape_flag = cfg.scrape_site_contacts if scrape_site_contacts is None else scrape_site_contacts
     cnpj_flag = cfg.enable_cnpj_enrichment if enable_cnpj_enrichment is None else enable_cnpj_enrichment
     requested_source = source or cfg.default_source
+    prospecting_mode = (mode or "corporate").strip().lower()
 
     effective_source = resolve_source(requested_source, cfg.outscraper_api_key)
     metrics = PipelineMetrics(source_used=effective_source)
@@ -135,48 +138,100 @@ def run_pipeline(
             timeout=cfg.http_timeout,
             ignored_domains=cfg.ignored_domains,
             scrape_site_contacts=scrape_flag,
+            prospecting_mode=prospecting_mode,
         )
-        metrics.live_sites_count = len(cleaned_df)
-        metrics.unique_domains_count = cleaned_df["domain"].nunique() if not cleaned_df.empty else 0
+        metrics.live_sites_count = int(cleaned_df["site_is_alive"].sum()) if "site_is_alive" in cleaned_df.columns else len(cleaned_df)
+        metrics.unique_domains_count = cleaned_df["domain"].dropna().nunique() if not cleaned_df.empty else 0
         if cleaned_df.empty:
-            logger.warning("Nenhum domínio corporativo ativo restante após Etapa 2 (Limpeza).")
+            logger.warning("Nenhum registro restante após Etapa 2 (Limpeza).")
             return pd.DataFrame()
 
-        enriched_df = batch_enrich(
-            df=cleaned_df,
-            session=session,
-            target_titles=cfg.target_titles,
-            target_seniorities=cfg.target_seniorities,
-            api_key=cfg.apollo_api_key,
-            cache=cache,
-            timeout=cfg.api_timeout,
-            max_workers=cfg.max_workers_api,
-            rate_limit_per_sec=cfg.api_rate_limit_per_sec,
-            enable_cnpj_enrichment=cnpj_flag,
-            brasilapi_rate_limit_per_sec=cfg.brasilapi_rate_limit_per_sec,
-        )
-        metrics.enriched_count = len(enriched_df)
-        if enriched_df.empty:
-            logger.warning("Nenhum contato com e-mail encontrado na Etapa 3 (Enriquecimento).")
-            return pd.DataFrame()
+        if prospecting_mode == "local":
+            # No modo local, enriquecemos e-mail/CNPJ quando possível mas NÃO descartamos leads com telefone/WhatsApp
+            has_domain_mask = cleaned_df["domain"].notna() & (cleaned_df["domain"].astype(str).str.strip() != "")
+            with_domain = cleaned_df[has_domain_mask].copy()
+            without_domain = cleaned_df[~has_domain_mask].copy()
 
-        valid_df = validate_emails(
-            df=enriched_df,
-            session=session,
-            api_key=cfg.millionverifier_api_key,
-            cache=cache,
-            timeout=cfg.api_timeout,
-            allow_catch_all=catch_all_flag,
-            max_workers=cfg.max_workers_api,
-            rate_limit_per_sec=cfg.api_rate_limit_per_sec,
-        )
-        metrics.verified_count = len(valid_df)
-        if valid_df.empty:
-            logger.warning("Nenhum e-mail aprovado após Etapa 4 (Validação).")
-            return pd.DataFrame()
+            if not with_domain.empty:
+                enriched_part = batch_enrich(
+                    df=with_domain,
+                    session=session,
+                    target_titles=cfg.target_titles,
+                    target_seniorities=cfg.target_seniorities,
+                    api_key=cfg.apollo_api_key,
+                    cache=cache,
+                    timeout=cfg.api_timeout,
+                    max_workers=cfg.max_workers_api,
+                    rate_limit_per_sec=cfg.api_rate_limit_per_sec,
+                    enable_cnpj_enrichment=cnpj_flag,
+                    brasilapi_rate_limit_per_sec=cfg.brasilapi_rate_limit_per_sec,
+                )
+                if not enriched_part.empty:
+                    validated_part = validate_emails(
+                        df=enriched_part,
+                        session=session,
+                        api_key=cfg.millionverifier_api_key,
+                        cache=cache,
+                        timeout=cfg.api_timeout,
+                        allow_catch_all=catch_all_flag,
+                        max_workers=cfg.max_workers_api,
+                        rate_limit_per_sec=cfg.api_rate_limit_per_sec,
+                    )
+                else:
+                    validated_part = pd.DataFrame()
 
-        valid_df = valid_df.copy()
-        valid_df["lead_score"] = compute_lead_score(valid_df)
+                # Preserva também empresas com domínio que não tiveram e-mail validado mas possuem telefone/WhatsApp
+                matched_domains = set(validated_part["domain"].dropna().astype(str)) if not validated_part.empty else set()
+                unmatched_with_domain = with_domain[~with_domain["domain"].astype(str).isin(matched_domains)].copy()
+                combined_parts = [part for part in (validated_part, unmatched_with_domain, without_domain) if not part.empty]
+                valid_df = pd.concat(combined_parts, ignore_index=True) if combined_parts else pd.DataFrame()
+            else:
+                valid_df = without_domain.copy()
+
+            if valid_df.empty:
+                logger.warning("Nenhum lead disponível no modo local.")
+                return pd.DataFrame()
+
+            valid_df = apply_commercial_diagnostics(valid_df)
+            valid_df["lead_score"] = compute_lead_score(valid_df)
+            metrics.enriched_count = int(valid_df["email"].notna().sum()) if "email" in valid_df.columns else 0
+            metrics.verified_count = len(valid_df)
+        else:
+            enriched_df = batch_enrich(
+                df=cleaned_df,
+                session=session,
+                target_titles=cfg.target_titles,
+                target_seniorities=cfg.target_seniorities,
+                api_key=cfg.apollo_api_key,
+                cache=cache,
+                timeout=cfg.api_timeout,
+                max_workers=cfg.max_workers_api,
+                rate_limit_per_sec=cfg.api_rate_limit_per_sec,
+                enable_cnpj_enrichment=cnpj_flag,
+                brasilapi_rate_limit_per_sec=cfg.brasilapi_rate_limit_per_sec,
+            )
+            metrics.enriched_count = len(enriched_df)
+            if enriched_df.empty:
+                logger.warning("Nenhum contato com e-mail encontrado na Etapa 3 (Enriquecimento).")
+                return pd.DataFrame()
+
+            valid_df = validate_emails(
+                df=enriched_df,
+                session=session,
+                api_key=cfg.millionverifier_api_key,
+                cache=cache,
+                timeout=cfg.api_timeout,
+                allow_catch_all=catch_all_flag,
+                max_workers=cfg.max_workers_api,
+                rate_limit_per_sec=cfg.api_rate_limit_per_sec,
+            )
+            metrics.verified_count = len(valid_df)
+            if valid_df.empty:
+                logger.warning("Nenhum e-mail aprovado após Etapa 4 (Validação).")
+                return pd.DataFrame()
+
+            valid_df = apply_commercial_diagnostics(valid_df)
+            valid_df["lead_score"] = compute_lead_score(valid_df)
 
         logger.info(metrics.format_summary(APP_VERSION))
 
@@ -195,6 +250,12 @@ def parse_args() -> argparse.Namespace:
         choices=("auto", "outscraper", "overpass"),
         default="auto",
         help="Fonte de extração ('auto' usa Outscraper se houver chave, senão Overpass/OSM)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("local", "corporate"),
+        default="local",
+        help="Modo de prospecção: 'local' (preserva sem site/agregador + diagnóstico) ou 'corporate' (apenas e-mail corporativo)",
     )
     parser.add_argument("--queries-file", type=Path, help="Arquivo .txt com uma busca por linha")
     parser.add_argument("--query", action="append", help="Busca inline (pode ser repetida)")
@@ -225,6 +286,7 @@ if __name__ == "__main__":
         cache_ttl_days=args.cache_ttl_days,
         scrape_site_contacts=not args.no_site_scrape,
         enable_cnpj_enrichment=not args.no_cnpj_enrich,
+        mode=args.mode,
     )
     print(f"\nTotal de leads válidos exportados: {len(result)}")
     if not result.empty:

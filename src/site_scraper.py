@@ -16,7 +16,7 @@ MAX_HTML_BYTES = 512 * 1024  # 512 KB
 EMAIL_REGEX = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
 CNPJ_REGEX = re.compile(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b")
 WHATSAPP_REGEX = re.compile(
-    r"https?://(?:wa\.me|api\.whatsapp\.com/send\?[^\s\"'<>]*phone=)(\+?\d[\d\s-]{8,18})?",
+    r"(?:https?://(?:wa\.me/|api\.whatsapp\.com/send\?[^\s\"'<>]*phone=|web\.whatsapp\.com/send\?[^\s\"'<>]*phone=)|whatsapp://send\?[^\s\"'<>]*phone=)(\+?\d[\d\s-]{8,18})?",
     re.IGNORECASE,
 )
 
@@ -82,6 +82,7 @@ def extract_contacts_from_html(html: str, domain: str, base_url: str = "") -> di
             "whatsapp": None,
             "linkedin_url": None,
             "instagram_url": None,
+            "facebook_url": None,
             "cnpj": None,
             "contact_urls": [],
         }
@@ -93,6 +94,7 @@ def extract_contacts_from_html(html: str, domain: str, base_url: str = "") -> di
     whatsapp_url: str | None = None
     linkedin_url: str | None = None
     instagram_url: str | None = None
+    facebook_url: str | None = None
     contact_urls: list[str] = []
 
     for tag in soup.find_all("a", href=True):
@@ -105,12 +107,19 @@ def extract_contacts_from_html(html: str, domain: str, base_url: str = "") -> di
                 email_candidates.append(addr)
             continue
 
-        if not whatsapp_url and ("wa.me/" in lower_href or "api.whatsapp.com" in lower_href):
+        if not whatsapp_url and (
+            "wa.me/" in lower_href
+            or "api.whatsapp.com" in lower_href
+            or "web.whatsapp.com" in lower_href
+            or lower_href.startswith("whatsapp://")
+        ):
             whatsapp_url = href
         elif not linkedin_url and "linkedin.com/" in lower_href:
             linkedin_url = href
         elif not instagram_url and "instagram.com/" in lower_href:
             instagram_url = href
+        elif not facebook_url and ("facebook.com/" in lower_href or "fb.com/" in lower_href):
+            facebook_url = href
 
         if base_url and any(hint in lower_href for hint in CONTACT_PATH_HINTS):
             resolved = urljoin(base_url, href)
@@ -134,6 +143,7 @@ def extract_contacts_from_html(html: str, domain: str, base_url: str = "") -> di
         "whatsapp": whatsapp_url,
         "linkedin_url": linkedin_url,
         "instagram_url": instagram_url,
+        "facebook_url": facebook_url,
         "cnpj": valid_cnpj,
         "contact_urls": contact_urls[:2],
     }
@@ -164,6 +174,7 @@ def _merge_contacts(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, An
         "whatsapp": base.get("whatsapp") or extra.get("whatsapp"),
         "linkedin_url": base.get("linkedin_url") or extra.get("linkedin_url"),
         "instagram_url": base.get("instagram_url") or extra.get("instagram_url"),
+        "facebook_url": base.get("facebook_url") or extra.get("facebook_url"),
         "cnpj": base.get("cnpj") or extra.get("cnpj"),
     }
 
@@ -174,30 +185,34 @@ def fetch_and_scrape_site(
     timeout: int = 6,
     scrape_contacts: bool = True,
 ) -> SiteScrapeResult:
-    """Verifica se o domínio está ativo (HTTPS/HTTP) e opcionalmente raspa contatos públicos."""
+    """Verifica se o domínio está ativo (HTTPS/HTTP), checa SSL e opcionalmente raspa contatos públicos."""
     for scheme in ("https", "http"):
         base_url = f"{scheme}://{domain}"
         try:
             resp = session.head(base_url, timeout=timeout, allow_redirects=True)
             status = resp.status_code
+            final_url = str(resp.url or base_url)
+            has_ssl = final_url.lower().startswith("https://")
             resp.close()
 
             if status < 400 and not scrape_contacts:
-                return SiteScrapeResult(is_alive=True)
+                return SiteScrapeResult(is_alive=True, has_ssl=has_ssl)
 
             if status < 400 or status in (403, 405, 406):
                 resp_get = session.get(base_url, timeout=timeout, allow_redirects=True, stream=True)
                 try:
                     if resp_get.status_code >= 400:
                         continue
+                    final_get_url = str(resp_get.url or base_url)
+                    has_ssl = final_get_url.lower().startswith("https://")
                     if not scrape_contacts:
-                        return SiteScrapeResult(is_alive=True)
+                        return SiteScrapeResult(is_alive=True, has_ssl=has_ssl)
                     html = _read_limited_html(resp_get)
-                    contacts = extract_contacts_from_html(html, domain=domain, base_url=resp_get.url)
+                    contacts = extract_contacts_from_html(html, domain=domain, base_url=final_get_url)
                 finally:
                     resp_get.close()
 
-                if not contacts["scraped_emails"] and contacts["contact_urls"]:
+                if (not contacts["scraped_emails"] or not contacts["whatsapp"]) and contacts["contact_urls"]:
                     try:
                         c_resp = session.get(
                             contacts["contact_urls"][0],
@@ -217,13 +232,15 @@ def fetch_and_scrape_site(
 
                 return SiteScrapeResult(
                     is_alive=True,
+                    has_ssl=has_ssl,
                     scraped_emails=contacts["scraped_emails"],
                     whatsapp=contacts["whatsapp"],
                     linkedin_url=contacts["linkedin_url"],
                     instagram_url=contacts["instagram_url"],
+                    facebook_url=contacts["facebook_url"],
                     cnpj=contacts["cnpj"],
                 )
         except requests.RequestException:
             continue
 
-    return SiteScrapeResult(is_alive=False)
+    return SiteScrapeResult(is_alive=False, has_ssl=False)

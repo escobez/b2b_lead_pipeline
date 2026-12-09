@@ -8,19 +8,23 @@ class SiteScrapeResult:
     """Resultado da verificação de disponibilidade e raspagem HTML de um domínio."""
 
     is_alive: bool = False
+    has_ssl: bool = False
     scraped_emails: list[str] = field(default_factory=list)
     whatsapp: str | None = None
     linkedin_url: str | None = None
     instagram_url: str | None = None
+    facebook_url: str | None = None
     cnpj: str | None = None
 
     def to_dict(self) -> dict:
         return {
             "is_alive": self.is_alive,
+            "has_ssl": self.has_ssl,
             "scraped_emails": self.scraped_emails,
             "whatsapp": self.whatsapp,
             "linkedin_url": self.linkedin_url,
             "instagram_url": self.instagram_url,
+            "facebook_url": self.facebook_url,
             "cnpj": self.cnpj,
         }
 

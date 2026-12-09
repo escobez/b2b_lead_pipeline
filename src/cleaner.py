@@ -1,6 +1,7 @@
 """Etapa 2: Sanitização de URLs, blacklist social, deduplicação e checagem/scraping de sites."""
 
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 import pandas as pd
@@ -10,6 +11,7 @@ import tldextract
 from .cache import PipelineCache
 from .http_client import ThreadLocalSessionFactory
 from .models import SiteScrapeResult
+from .phone_utils import resolve_best_whatsapp
 from .site_scraper import fetch_and_scrape_site
 
 logger = logging.getLogger("b2b_pipeline.cleaner")
@@ -94,10 +96,12 @@ def _check_domains_parallel(
                     c = cached_contacts or {}
                     results[domain] = SiteScrapeResult(
                         is_alive=cached_alive,
+                        has_ssl=bool(c.get("has_ssl", False)),
                         scraped_emails=c.get("scraped_emails", []),
                         whatsapp=c.get("whatsapp"),
                         linkedin_url=c.get("linkedin_url"),
                         instagram_url=c.get("instagram_url"),
+                        facebook_url=c.get("facebook_url"),
                         cnpj=c.get("cnpj"),
                     )
                     continue
@@ -133,6 +137,62 @@ def _check_domains_parallel(
     return results
 
 
+def _normalize_text_key(val: Any) -> str:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    text = str(val).strip().lower()
+    return re.sub(r"[^a-z0-9]+", "", text)
+
+
+def _clean_str(val: Any) -> str:
+    if val is None or (isinstance(val, float) and pd.isna(val)) or pd.isna(val):
+        return ""
+    text = str(val).strip()
+    return "" if text.lower() in ("nan", "none") else text
+
+
+def deduplicate_leads_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Deduplicação inteligente multi-chave por telefone E.164, domínio, CNPJ e empresa+cidade."""
+    if df.empty:
+        return df.copy()
+
+    seen_phones: set[str] = set()
+    seen_domains: set[str] = set()
+    seen_cnpjs: set[str] = set()
+    seen_name_city: set[str] = set()
+    keep_indices: list[int] = []
+
+    for idx, row in df.iterrows():
+        phone_e164 = _clean_str(row.get("phone_e164"))
+        domain = _clean_str(row.get("domain")).lower()
+        cnpj = re.sub(r"\D", "", _clean_str(row.get("cnpj")))
+        name_key = _normalize_text_key(row.get("company_name"))
+        city_key = _normalize_text_key(row.get("city"))
+        name_city_key = f"{name_key}::{city_key}" if name_key else ""
+
+        if phone_e164 and phone_e164 in seen_phones:
+            continue
+        if domain and domain in seen_domains:
+            continue
+        if len(cnpj) == 14 and cnpj in seen_cnpjs:
+            continue
+        if name_city_key and name_city_key in seen_name_city:
+            continue
+
+        if phone_e164:
+            seen_phones.add(phone_e164)
+        if domain:
+            seen_domains.add(domain)
+        if len(cnpj) == 14:
+            seen_cnpjs.add(cnpj)
+        if name_city_key:
+            seen_name_city.add(name_city_key)
+
+        keep_indices.append(idx)
+
+    return df.loc[keep_indices].reset_index(drop=True)
+
+
 def process_and_deduplicate(
     df: pd.DataFrame,
     session: requests.Session | None = None,
@@ -142,13 +202,19 @@ def process_and_deduplicate(
     timeout: int = 6,
     ignored_domains: tuple[str, ...] = DEFAULT_IGNORED_DOMAINS,
     scrape_site_contacts: bool = True,
+    prospecting_mode: str = "corporate",
 ) -> pd.DataFrame:
-    """Limpa URLs, filtra redes sociais, deduplica por domínio raiz e raspa contatos públicos."""
+    """Limpa URLs, classifica presença web, deduplica multi-chave, normaliza telefones e raspa sites."""
     _ = session
     if df.empty:
         return df.copy()
 
-    logger.info("Iniciando limpeza e deduplicação de %d registros...", len(df))
+    is_local_mode = (prospecting_mode or "corporate").strip().lower() == "local"
+    logger.info(
+        "Iniciando limpeza e deduplicação de %d registros (modo=%s)...",
+        len(df),
+        "local" if is_local_mode else "corporate",
+    )
     cleaned = df.copy()
 
     def _extract_social_if_ignored(raw_url: Any) -> str | None:
@@ -157,47 +223,96 @@ def process_and_deduplicate(
             return raw_url.strip()
         return None
 
-    cleaned["social_url"] = cleaned["raw_website"].apply(_extract_social_if_ignored)
-    cleaned["domain"] = cleaned["raw_website"].apply(
+    def _classify_raw_website(raw_url: Any) -> str:
+        root = _extract_root_domain(raw_url)
+        if not root:
+            return "none"
+        if root in ignored_domains:
+            return "aggregator_only"
+        return "corporate_domain"
+
+    raw_website_col = cleaned["raw_website"] if "raw_website" in cleaned.columns else pd.Series([None] * len(cleaned))
+    cleaned["raw_website_type"] = raw_website_col.apply(_classify_raw_website)
+    cleaned["social_url"] = raw_website_col.apply(_extract_social_if_ignored)
+    cleaned["domain"] = raw_website_col.apply(
         lambda u: clean_and_extract_domain(u, ignored_domains=ignored_domains)
     )
 
-    before_drop = len(cleaned)
-    cleaned = cleaned.dropna(subset=["domain"])
-    logger.info("Removidos %d registros sem domínio corporativo válido.", before_drop - len(cleaned))
-
-    cleaned = cleaned.drop_duplicates(subset=["domain"], keep="first").reset_index(drop=True)
-    logger.info("Registros únicos por domínio raiz: %d", len(cleaned))
+    if not is_local_mode:
+        before_drop = len(cleaned)
+        cleaned = cleaned.dropna(subset=["domain"])
+        logger.info("Removidos %d registros sem domínio corporativo válido.", before_drop - len(cleaned))
+        cleaned = cleaned.drop_duplicates(subset=["domain"], keep="first").reset_index(drop=True)
+        logger.info("Registros únicos por domínio raiz: %d", len(cleaned))
 
     for col, default_val in (
         ("whatsapp", None),
         ("scraped_emails", ""),
         ("cnpj", None),
         ("scraped_linkedin_url", None),
+        ("facebook_url", None),
+        ("site_is_alive", False),
+        ("has_ssl", False),
     ):
         if col not in cleaned.columns:
             cleaned[col] = default_val
 
-    if check_live_sites and not cleaned.empty:
-        logger.info("Verificando sites ativos e raspando contatos públicos (paralelo)...")
+    domains_to_check = cleaned["domain"].dropna().astype(str).unique().tolist()
+    if check_live_sites and domains_to_check:
+        logger.info("Verificando %d sites ativos, SSL e raspando contatos públicos (paralelo)...", len(domains_to_check))
         site_map = _check_domains_parallel(
-            cleaned["domain"].tolist(),
+            domains_to_check,
             cache=cache,
             max_workers=max_workers,
             timeout=timeout,
             scrape_site_contacts=scrape_site_contacts,
         )
-        cleaned = cleaned[cleaned["domain"].map(lambda d: site_map[d].is_alive)].reset_index(drop=True)
-        cleaned["whatsapp"] = cleaned["domain"].map(lambda d: site_map[d].whatsapp)
+
+        def _site_attr(domain_val: Any, attr: str, default: Any = None) -> Any:
+            if pd.isna(domain_val) or not domain_val:
+                return default
+            info = site_map.get(str(domain_val))
+            return getattr(info, attr, default) if info is not None else default
+
+        cleaned["site_is_alive"] = cleaned["domain"].map(lambda d: _site_attr(d, "is_alive", False))
+        cleaned["has_ssl"] = cleaned["domain"].map(lambda d: _site_attr(d, "has_ssl", False))
+
+        if not is_local_mode:
+            cleaned = cleaned[cleaned["site_is_alive"]].reset_index(drop=True)
+
+        cleaned["whatsapp"] = cleaned["domain"].map(lambda d: _site_attr(d, "whatsapp", None))
         cleaned["scraped_emails"] = cleaned["domain"].map(
-            lambda d: ", ".join(site_map[d].scraped_emails)
+            lambda d: ", ".join(_site_attr(d, "scraped_emails", []) or [])
         )
-        cleaned["cnpj"] = cleaned["domain"].map(lambda d: site_map[d].cnpj)
-        cleaned["scraped_linkedin_url"] = cleaned["domain"].map(lambda d: site_map[d].linkedin_url)
+        cleaned["cnpj"] = cleaned["domain"].map(lambda d: _site_attr(d, "cnpj", None))
+        cleaned["scraped_linkedin_url"] = cleaned["domain"].map(lambda d: _site_attr(d, "linkedin_url", None))
+        cleaned["facebook_url"] = cleaned["domain"].map(lambda d: _site_attr(d, "facebook_url", None))
         cleaned["social_url"] = cleaned.apply(
-            lambda row: row["social_url"] or site_map[row["domain"]].instagram_url,
+            lambda row: row["social_url"] or _site_attr(row["domain"], "instagram_url", None),
             axis=1,
         )
-        logger.info("Empresas com website ativo: %d", len(cleaned))
+        logger.info("Empresas com website ativo: %d / %d", int(cleaned["site_is_alive"].sum()), len(cleaned))
+    elif not check_live_sites:
+        cleaned["site_is_alive"] = cleaned["domain"].notna()
+
+    # Normalização de telefone e classificação Fixo vs. Celular/WhatsApp
+    phone_series = cleaned["phone"] if "phone" in cleaned.columns else pd.Series([None] * len(cleaned))
+    resolved_phones = [
+        resolve_best_whatsapp(scraped_wa=wa, raw_phone=ph)
+        for wa, ph in zip(cleaned["whatsapp"], phone_series)
+    ]
+    cleaned["phone_e164"] = [item["phone_e164"] for item in resolved_phones]
+    cleaned["phone_type"] = [item["phone_type"] for item in resolved_phones]
+    cleaned["is_whatsapp_likely"] = [item["is_whatsapp_likely"] for item in resolved_phones]
+    cleaned["whatsapp"] = [item["whatsapp_url"] for item in resolved_phones]
+
+    if is_local_mode:
+        before_dedup = len(cleaned)
+        cleaned = deduplicate_leads_df(cleaned)
+        logger.info(
+            "Deduplicação multi-chave (modo local): %d -> %d registros únicos.",
+            before_dedup,
+            len(cleaned),
+        )
 
     return cleaned

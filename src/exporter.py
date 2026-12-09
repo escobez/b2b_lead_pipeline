@@ -13,6 +13,10 @@ def _sort_leads(df: pd.DataFrame) -> pd.DataFrame:
     sort_cols: list[str] = []
     ascending: list[bool] = []
 
+    if "opportunity_score" in df.columns:
+        sort_cols.append("opportunity_score")
+        ascending.append(False)
+
     if "lead_score" in df.columns:
         sort_cols.append("lead_score")
         ascending.append(False)

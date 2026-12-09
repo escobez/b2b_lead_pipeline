@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from dotenv import load_dotenv
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "2.0.0-beta"
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
@@ -18,10 +18,19 @@ class PipelineConfig:
     apollo_api_key: str | None = os.getenv("APOLLO_API_KEY") or None
     millionverifier_api_key: str | None = os.getenv("MILLIONVERIFIER_API_KEY") or None
 
+    # Provedores opcionais para motor de mensagens (todos opcionais; Spintax local sempre disponível)
+    gemini_api_key: str | None = os.getenv("GEMINI_API_KEY") or None
+    groq_api_key: str | None = os.getenv("GROQ_API_KEY") or None
+    ollama_url: str = os.getenv("OLLAMA_URL") or "http://localhost:11434"
+    ollama_model: str = os.getenv("OLLAMA_MODEL") or "llama3.2"
+
     cache_db_path: Path = BASE_DIR / "data" / "pipeline_cache.db"
+    crm_db_path: Path = BASE_DIR / "data" / "crm.db"
     output_dir: Path = BASE_DIR / "output"
 
     default_source: str = "auto"  # 'auto', 'outscraper', 'overpass'
+    default_prospecting_mode: str = "local"  # 'local' ou 'corporate'
+    default_followup_hours: int = 48
     max_workers_http: int = 20
     max_workers_api: int = 5
     api_rate_limit_per_sec: float = 4.0
@@ -71,7 +80,10 @@ class PipelineConfig:
     )
     export_columns: tuple[str, ...] = field(
         default=(
+            "opportunity_score",
             "lead_score",
+            "digital_status",
+            "commercial_diagnosis",
             "company_name",
             "razao_social",
             "cnae",
@@ -79,7 +91,10 @@ class PipelineConfig:
             "city",
             "state",
             "domain",
+            "has_ssl",
             "phone",
+            "phone_e164",
+            "phone_type",
             "whatsapp",
             "cnpj",
             "first_name",
@@ -92,5 +107,6 @@ class PipelineConfig:
             "scraped_emails",
             "linkedin_url",
             "social_url",
+            "facebook_url",
         )
     )

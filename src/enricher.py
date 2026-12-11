@@ -44,7 +44,7 @@ def enrich_domain_apollo(
     rate_limiter: RateLimiter | None = None,
 ) -> dict[str, Any] | None:
     """Busca o decisor principal (C-Level/Founder/Diretor) no Apollo.io para o domínio."""
-    if not api_key:
+    if not api_key or not domain or not isinstance(domain, str) or not domain.strip():
         return None
 
     if cache is not None:
@@ -174,8 +174,9 @@ def batch_enrich(
     rate_limit_per_sec: float = 4.0,
     enable_cnpj_enrichment: bool = True,
     brasilapi_rate_limit_per_sec: float = 0.35,
+    require_email: bool = True,
 ) -> pd.DataFrame:
-    """Enriquece domínios via Apollo + BrasilAPI CNPJ + fallback de e-mails raspados."""
+    """Enriquece leads via Apollo + BrasilAPI CNPJ + fallback de e-mails raspados."""
     _ = session
     if df.empty:
         return df.copy()
@@ -183,80 +184,90 @@ def batch_enrich(
     if not api_key:
         logger.info("APOLLO_API_KEY não configurada: usando contatos reais raspados do site/Maps e CNPJ.")
 
-    logger.info("Iniciando enriquecimento para %d domínios...", len(df))
+    logger.info("Iniciando enriquecimento para %d registro(s) (require_email=%s)...", len(df), require_email)
     rows = df.to_dict(orient="records")
-    session_factory = ThreadLocalSessionFactory(pool_maxsize=max(4, max_workers))
     apollo_limiter = RateLimiter(calls_per_second=rate_limit_per_sec) if api_key else None
     brasilapi_limiter = RateLimiter(calls_per_second=brasilapi_rate_limit_per_sec)
     enriched_rows: list[dict[str, Any]] = []
 
-    def _enrich_row(row_dict: dict[str, Any]) -> dict[str, Any] | None:
-        domain = row_dict["domain"]
-        thread_session = session_factory.get_session()
+    with ThreadLocalSessionFactory(pool_maxsize=max(4, max_workers)) as session_factory:
+        def _enrich_row(row_dict: dict[str, Any]) -> dict[str, Any] | None:
+            raw_domain = row_dict.get("domain")
+            domain = str(raw_domain).strip() if pd.notna(raw_domain) and raw_domain else ""
+            thread_session = session_factory.get_session()
 
-        person = enrich_domain_apollo(
-            domain=domain,
-            session=thread_session,
-            target_titles=target_titles,
-            target_seniorities=target_seniorities,
-            api_key=api_key,
-            cache=cache,
-            timeout=timeout,
-            rate_limiter=apollo_limiter,
-        )
-
-        cnpj_info = (
-            enrich_cnpj_brasilapi(
-                cnpj=row_dict.get("cnpj"),
-                session=thread_session,
-                cache=cache,
-                timeout=min(timeout, 10),
-                rate_limiter=brasilapi_limiter,
+            person = (
+                enrich_domain_apollo(
+                    domain=domain,
+                    session=thread_session,
+                    target_titles=target_titles,
+                    target_seniorities=target_seniorities,
+                    api_key=api_key,
+                    cache=cache,
+                    timeout=timeout,
+                    rate_limiter=apollo_limiter,
+                )
+                if domain
+                else None
             )
-            if enable_cnpj_enrichment
-            else None
-        )
 
-        merged = dict(row_dict)
-        if cnpj_info:
-            merged["razao_social"] = cnpj_info.get("razao_social")
-            merged["cnae"] = cnpj_info.get("cnae")
+            cnpj_info = (
+                enrich_cnpj_brasilapi(
+                    cnpj=row_dict.get("cnpj"),
+                    session=thread_session,
+                    cache=cache,
+                    timeout=min(timeout, 10),
+                    rate_limiter=brasilapi_limiter,
+                )
+                if enable_cnpj_enrichment
+                else None
+            )
 
-        if person and person.get("email"):
-            merged.update(person)
-            merged["email_source"] = "apollo"
-        else:
-            fallback_email, fallback_source = _extract_fallback_email(row_dict)
-            if not fallback_email:
-                return None
-            if person:
-                merged.update({k: v for k, v in person.items() if v is not None})
-            merged["email"] = fallback_email
-            merged["email_source"] = fallback_source
+            merged = dict(row_dict)
+            if cnpj_info:
+                merged["razao_social"] = cnpj_info.get("razao_social")
+                merged["cnae"] = cnpj_info.get("cnae")
 
-        if not merged.get("first_name") and cnpj_info and cnpj_info.get("partner_name"):
-            parts = cnpj_info["partner_name"].split()
-            merged["first_name"] = parts[0]
-            merged["last_name"] = " ".join(parts[1:]) if len(parts) > 1 else ""
-            if not merged.get("title") and cnpj_info.get("partner_role"):
-                merged["title"] = cnpj_info["partner_role"]
+            if person and person.get("email"):
+                merged.update(person)
+                merged["email_source"] = "apollo"
+            else:
+                fallback_email, fallback_source = _extract_fallback_email(row_dict)
+                if person:
+                    merged.update({k: v for k, v in person.items() if v is not None})
+                if fallback_email:
+                    merged["email"] = fallback_email
+                    merged["email_source"] = fallback_source
+                elif require_email:
+                    return None
+                else:
+                    merged.setdefault("email", None)
+                    merged.setdefault("email_source", None)
 
-        scraped_li = merged.get("scraped_linkedin_url")
-        if not merged.get("linkedin_url") and isinstance(scraped_li, str) and scraped_li.strip():
-            merged["linkedin_url"] = scraped_li.strip()
+            if not merged.get("first_name") and cnpj_info and cnpj_info.get("partner_name"):
+                parts = cnpj_info["partner_name"].split()
+                merged["first_name"] = parts[0]
+                merged["last_name"] = " ".join(parts[1:]) if len(parts) > 1 else ""
+                if not merged.get("title") and cnpj_info.get("partner_role"):
+                    merged["title"] = cnpj_info["partner_role"]
 
-        return merged
+            scraped_li = merged.get("scraped_linkedin_url")
+            if not merged.get("linkedin_url") and isinstance(scraped_li, str) and scraped_li.strip():
+                merged["linkedin_url"] = scraped_li.strip()
 
-    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
-        futures = [executor.submit(_enrich_row, r) for r in rows]
-        for future in as_completed(futures):
-            try:
-                result_row = future.result()
-                if result_row is not None:
-                    enriched_rows.append(result_row)
-            except Exception as exc:
-                logger.error("Erro inesperado no enriquecimento paralelo: %s", exc)
+            return merged
+
+        with ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
+            futures = [executor.submit(_enrich_row, r) for r in rows]
+            for future in as_completed(futures):
+                try:
+                    result_row = future.result()
+                    if result_row is not None:
+                        enriched_rows.append(result_row)
+                except Exception as exc:
+                    logger.error("Erro inesperado no enriquecimento paralelo: %s", exc)
 
     result_df = pd.DataFrame(enriched_rows)
-    logger.info("Enriquecimento concluído: %d leads com e-mail real.", len(result_df))
+    with_email_cnt = int(result_df["email"].notna().sum()) if not result_df.empty and "email" in result_df.columns else 0
+    logger.info("Enriquecimento concluído: %d lead(s) retornado(s) (%d com e-mail).", len(result_df), with_email_cnt)
     return result_df

@@ -38,10 +38,25 @@ class PipelineCache:
                 CREATE TABLE IF NOT EXISTS site_status (
                     domain TEXT PRIMARY KEY,
                     is_alive INTEGER NOT NULL,
+                    has_ssl INTEGER DEFAULT 0,
+                    site_health TEXT DEFAULT '',
+                    site_details TEXT DEFAULT '',
+                    redirected_social_url TEXT DEFAULT '',
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
                 """
             )
+            existing_site_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(site_status)").fetchall()
+            }
+            for col_name, col_def in (
+                ("has_ssl", "INTEGER DEFAULT 0"),
+                ("site_health", "TEXT DEFAULT ''"),
+                ("site_details", "TEXT DEFAULT ''"),
+                ("redirected_social_url", "TEXT DEFAULT ''"),
+            ):
+                if col_name not in existing_site_cols:
+                    conn.execute(f"ALTER TABLE site_status ADD COLUMN {col_name} {col_def};")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS site_contacts (
@@ -94,9 +109,16 @@ class PipelineCache:
                 return conn.execute(sql_with_ttl, (key, self._ttl_modifier())).fetchone()
             return conn.execute(sql_no_ttl, (key,)).fetchone()
 
-    def get_extraction(self, query: str, limit: int, source: str = "outscraper") -> list[dict[str, Any]] | None:
-        """Recupera registros em cache de uma consulta respeitando o TTL."""
-        query_key = f"{source}::{query.strip().lower()}::{limit}"
+    def get_extraction(
+        self,
+        query: str,
+        limit: int,
+        source: str = "outscraper",
+        mode: str = "corporate",
+    ) -> list[dict[str, Any]] | None:
+        """Recupera registros em cache de uma consulta respeitando modo e TTL."""
+        normalized_mode = (mode or "corporate").strip().lower()
+        query_key = f"{source}::{normalized_mode}::{query.strip().lower()}::{limit}"
         row = self._query_one(
             "SELECT payload_json FROM extraction_cache WHERE query_key = ? AND updated_at >= datetime('now', ?)",
             "SELECT payload_json FROM extraction_cache WHERE query_key = ?",
@@ -105,10 +127,16 @@ class PipelineCache:
         return json.loads(row[0]) if row is not None else None
 
     def set_extraction(
-        self, query: str, limit: int, records: list[dict[str, Any]], source: str = "outscraper"
+        self,
+        query: str,
+        limit: int,
+        records: list[dict[str, Any]],
+        source: str = "outscraper",
+        mode: str = "corporate",
     ) -> None:
-        """Persiste registros extraídos de uma consulta."""
-        query_key = f"{source}::{query.strip().lower()}::{limit}"
+        """Persiste registros extraídos de uma consulta segregados por modo."""
+        normalized_mode = (mode or "corporate").strip().lower()
+        query_key = f"{source}::{normalized_mode}::{query.strip().lower()}::{limit}"
         serialized = json.dumps(records, ensure_ascii=False)
         with self._connect() as conn:
             conn.execute(
@@ -130,17 +158,66 @@ class PipelineCache:
         )
         return bool(row[0]) if row is not None else None
 
-    def set_site_status(self, domain: str, is_alive: bool) -> None:
+    def get_site_meta(self, domain: str) -> dict[str, Any] | None:
+        """Recupera metadados completos do status do site (is_alive, has_ssl, site_health, redirect)."""
+        row = self._query_one(
+            """
+            SELECT is_alive, has_ssl, site_health, site_details, redirected_social_url
+            FROM site_status
+            WHERE domain = ? AND updated_at >= datetime('now', ?)
+            """,
+            """
+            SELECT is_alive, has_ssl, site_health, site_details, redirected_social_url
+            FROM site_status
+            WHERE domain = ?
+            """,
+            domain,
+        )
+        if row is None:
+            return None
+        is_alive = bool(row[0])
+        site_health = row[2] or ("online_relevant" if is_alive else "offline")
+        return {
+            "is_alive": is_alive,
+            "has_ssl": bool(row[1]),
+            "site_health": site_health,
+            "site_details": row[3] or "",
+            "redirected_social_url": row[4] or None,
+        }
+
+    def set_site_status(
+        self,
+        domain: str,
+        is_alive: bool,
+        has_ssl: bool = False,
+        site_health: str | None = None,
+        site_details: str = "",
+        redirected_social_url: str | None = None,
+    ) -> None:
+        effective_health = site_health or ("online_relevant" if is_alive else "offline")
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO site_status (domain, is_alive)
-                VALUES (?, ?)
+                INSERT INTO site_status (
+                    domain, is_alive, has_ssl, site_health, site_details, redirected_social_url
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(domain) DO UPDATE SET
                     is_alive = excluded.is_alive,
+                    has_ssl = excluded.has_ssl,
+                    site_health = excluded.site_health,
+                    site_details = excluded.site_details,
+                    redirected_social_url = excluded.redirected_social_url,
                     updated_at = CURRENT_TIMESTAMP
                 """,
-                (domain, int(is_alive)),
+                (
+                    domain,
+                    int(is_alive),
+                    int(has_ssl),
+                    effective_health,
+                    site_details or "",
+                    redirected_social_url or "",
+                ),
             )
 
     def get_site_contacts(self, domain: str) -> dict[str, Any] | None:

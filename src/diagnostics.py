@@ -9,6 +9,7 @@ DIGITAL_STATUS_LABELS: dict[str, str] = {
     "sem_site": "Sem website cadastrado — alta oportunidade para criar presença digital profissional.",
     "apenas_agregador": "Usa apenas rede social ou agregador (Instagram/Linktree) como site principal.",
     "site_fora_do_ar": "Domínio cadastrado está fora do ar ou inacessível no momento.",
+    "site_irrelevante": "Domínio ativo, mas exibe página em construção, estacionada ou sem conteúdo real.",
     "site_sem_ssl": "Website ativo sem certificado HTTPS/SSL (exibe alerta de site não seguro).",
     "site_ok": "Website ativo com HTTPS/SSL.",
 }
@@ -21,17 +22,24 @@ def _has_text(val: Any) -> bool:
 def classify_digital_presence(row: dict[str, Any] | pd.Series) -> tuple[str, str]:
     """Classifica o status digital da empresa e gera o gancho comercial correspondente."""
     raw_type = str(row.get("raw_website_type") or "").strip().lower()
+    site_health = str(row.get("site_health") or "").strip().lower()
     domain = row.get("domain")
     has_domain = _has_text(domain)
     site_is_alive = bool(row.get("site_is_alive")) if pd.notna(row.get("site_is_alive")) else False
     has_ssl = bool(row.get("has_ssl")) if pd.notna(row.get("has_ssl")) else False
 
-    if raw_type == "aggregator_only" or (not has_domain and _has_text(row.get("social_url"))):
+    if (
+        site_health == "redirected_social"
+        or raw_type == "aggregator_only"
+        or (not has_domain and _has_text(row.get("social_url")))
+    ):
         status = "apenas_agregador"
     elif not has_domain:
         status = "sem_site"
     elif not site_is_alive:
         status = "site_fora_do_ar"
+    elif site_health == "irrelevant_content":
+        status = "site_irrelevante"
     elif not has_ssl:
         status = "site_sem_ssl"
     else:
@@ -65,6 +73,8 @@ def compute_opportunity_score(df: pd.DataFrame) -> pd.Series:
         digital_status = str(row.get("digital_status") or "").strip().lower()
         if digital_status in ("sem_site", "site_fora_do_ar"):
             score += 35
+        elif digital_status == "site_irrelevante":
+            score += 32
         elif digital_status == "apenas_agregador":
             score += 30
         elif digital_status == "site_sem_ssl":

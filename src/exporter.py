@@ -63,6 +63,9 @@ def export_leads(
         "category",
         "city",
         "state",
+        "full_address",
+        "site_health",
+        "site_details",
         "phone",
         "whatsapp",
         "cnpj",
@@ -71,6 +74,8 @@ def export_leads(
         "title",
         "scraped_emails",
         "social_url",
+        "facebook_url",
+        "place_id",
     )
     for text_col in text_cols:
         if text_col in normalized.columns:

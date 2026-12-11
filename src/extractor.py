@@ -1,7 +1,9 @@
 """Etapa 1: Extração de empresas via Outscraper (Google Maps) ou Overpass API (OpenStreetMap)."""
 
 import logging
+import math
 import re
+import unicodedata
 from typing import Any
 import pandas as pd
 import requests
@@ -17,43 +19,138 @@ OVERPASS_URLS = (
 )
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OSM_HEADERS = {
-    "User-Agent": "b2b_lead_pipeline/1.0",
+    "User-Agent": "b2b_lead_pipeline/2.1",
     "Accept": "application/json, */*",
 }
 
+
+def _strip_accents(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
+
+
+# Chaves sem acento para matching robusto em português
 CATEGORY_TO_OSM_TAGS: dict[str, list[tuple[str, str]]] = {
     "odont": [("amenity", "dentist")],
     "dentist": [("amenity", "dentist")],
-    "clínica": [("amenity", "clinic"), ("amenity", "doctors")],
     "clinica": [("amenity", "clinic"), ("amenity", "doctors")],
-    "médic": [("amenity", "clinic"), ("amenity", "doctors")],
     "medic": [("amenity", "clinic"), ("amenity", "doctors")],
-    "farmác": [("amenity", "pharmacy")],
+    "saude": [("amenity", "clinic"), ("amenity", "doctors")],
+    "veterinar": [("amenity", "veterinary")],
+    "pet": [("shop", "pet"), ("amenity", "veterinary")],
+    "fisioterap": [("healthcare", "physiotherapist"), ("amenity", "clinic")],
+    "psicolog": [("healthcare", "psychotherapist"), ("amenity", "clinic")],
+    "estetic": [("shop", "beauty")],
+    "beleza": [("shop", "beauty"), ("shop", "hairdresser")],
+    "salao": [("shop", "hairdresser"), ("shop", "beauty")],
+    "cabeleir": [("shop", "hairdresser")],
+    "barbear": [("shop", "hairdresser")],
     "farmac": [("amenity", "pharmacy")],
+    "drogaria": [("amenity", "pharmacy")],
+    "otica": [("shop", "optician")],
     "restauran": [("amenity", "restaurant")],
-    "café": [("amenity", "cafe")],
+    "pizzar": [("amenity", "restaurant"), ("amenity", "fast_food")],
+    "hamburguer": [("amenity", "fast_food"), ("amenity", "restaurant")],
+    "lanchonete": [("amenity", "fast_food"), ("amenity", "cafe")],
     "cafe": [("amenity", "cafe")],
     "padaria": [("shop", "bakery")],
+    "confeitaria": [("shop", "bakery"), ("shop", "pastry")],
     "supermercado": [("shop", "supermarket")],
+    "mercado": [("shop", "supermarket"), ("shop", "convenience")],
     "academia": [("leisure", "fitness_centre")],
+    "pilates": [("leisure", "fitness_centre"), ("leisure", "sports_centre")],
     "escola": [("amenity", "school")],
+    "autoescola": [("amenity", "driving_school")],
     "hotel": [("tourism", "hotel")],
+    "pousada": [("tourism", "guest_house"), ("tourism", "hotel")],
     "advoc": [("office", "lawyer")],
+    "juridic": [("office", "lawyer")],
     "contab": [("office", "accountant")],
     "imobil": [("office", "estate_agent")],
+    "arquitet": [("office", "architect")],
+    "engenhar": [("office", "engineer"), ("office", "company")],
+    "construtor": [("office", "company"), ("office", "engineer")],
     "tecnologia": [("office", "it"), ("office", "company")],
     "software": [("office", "it"), ("office", "company")],
     "marketing": [("office", "advertising_agency"), ("office", "company")],
-    "agência": [("office", "advertising_agency"), ("office", "company")],
     "agencia": [("office", "advertising_agency"), ("office", "company")],
-    "indústr": [("man_works", "yes"), ("office", "company"), ("industrial", "factory")],
-    "industr": [("office", "company"), ("landuse", "industrial")],
-    "metalúrg": [("craft", "metal_construction"), ("office", "company")],
+    "industr": [("man_made", "works"), ("office", "company"), ("industrial", "factory")],
+    "fabrica": [("man_made", "works"), ("industrial", "factory")],
     "metalurg": [("craft", "metal_construction"), ("office", "company")],
-    "mecânic": [("shop", "car_repair")],
+    "marcenar": [("craft", "carpenter"), ("shop", "furniture")],
+    "moveis": [("shop", "furniture")],
     "mecanic": [("shop", "car_repair")],
     "oficina": [("shop", "car_repair")],
+    "borrachar": [("shop", "tyres"), ("shop", "car_repair")],
+    "lava jato": [("amenity", "car_wash")],
+    "roupa": [("shop", "clothes")],
+    "moda": [("shop", "clothes")],
+    "construcao": [("shop", "hardware"), ("shop", "doityourself")],
+    "ferragem": [("shop", "hardware")],
 }
+
+OSM_CATEGORY_PT_BR: dict[str, str] = {
+    "dentist": "clínicas odontológicas",
+    "clinic": "clínicas médicas",
+    "doctors": "consultórios médicos",
+    "veterinary": "clínicas veterinárias",
+    "pet": "pet shops",
+    "physiotherapist": "clínicas de fisioterapia",
+    "psychotherapist": "consultórios de psicologia",
+    "beauty": "clínicas de estética e beleza",
+    "hairdresser": "salões de beleza e barbearias",
+    "pharmacy": "farmácias",
+    "optician": "óticas",
+    "restaurant": "restaurantes",
+    "fast_food": "lanchonetes e restaurantes",
+    "cafe": "cafeterias",
+    "bakery": "padarias",
+    "pastry": "confeitarias",
+    "supermarket": "supermercados",
+    "convenience": "mercados locais",
+    "fitness_centre": "academias",
+    "sports_centre": "centros esportivos",
+    "school": "escolas",
+    "language_school": "escolas de idiomas",
+    "driving_school": "autoescolas",
+    "hotel": "hotéis",
+    "guest_house": "pousadas",
+    "lawyer": "escritórios de advocacia",
+    "accountant": "escritórios de contabilidade",
+    "estate_agent": "imobiliárias",
+    "architect": "escritórios de arquitetura",
+    "engineer": "escritórios de engenharia",
+    "it": "empresas de tecnologia",
+    "advertising_agency": "agências de marketing",
+    "company": "empresas locais",
+    "works": "indústrias",
+    "factory": "indústrias",
+    "metal_construction": "metalúrgicas",
+    "carpenter": "marcenarias",
+    "furniture": "lojas de móveis",
+    "car_repair": "oficinas mecânicas",
+    "tyres": "auto centers e borracharias",
+    "car_wash": "lava-jatos",
+    "clothes": "lojas de moda",
+    "hardware": "lojas de materiais e ferragens",
+    "doityourself": "lojas de materiais de construção",
+    "shop": "comércios locais",
+}
+
+
+def humanize_osm_category(raw_category: str | None) -> str:
+    """Converte tags cruas do OSM (ex.: 'car_repair', 'dentist') para rótulos naturais em PT-BR."""
+    if not raw_category or not isinstance(raw_category, str):
+        return "negócios locais"
+    cleaned = raw_category.strip()
+    if not cleaned or cleaned.lower() == "nan":
+        return "negócios locais"
+    lowered = cleaned.lower()
+    if lowered in OSM_CATEGORY_PT_BR:
+        return OSM_CATEGORY_PT_BR[lowered]
+    if "_" in cleaned:
+        return cleaned.replace("_", " ").strip()
+    return cleaned
 
 
 def resolve_source(requested_source: str, outscraper_api_key: str | None) -> str:
@@ -81,6 +178,8 @@ def _normalize_outscraper_item(item: dict[str, Any]) -> dict[str, Any]:
         "reviews": item.get("reviews"),
         "place_id": item.get("place_id") or item.get("google_id"),
         "maps_email": item.get("email"),
+        "lat": item.get("latitude"),
+        "lon": item.get("longitude"),
     }
 
 
@@ -90,11 +189,11 @@ def parse_query_location_and_tags(query: str) -> tuple[str, str | None, list[tup
     if match:
         city = match.group(1).strip()
         state = match.group(2).strip().upper() if match.group(2) else None
-        niche = query[: match.start()].strip().lower()
+        niche = _strip_accents(query[: match.start()].strip().lower())
     else:
         city = query.strip()
         state = None
-        niche = query.strip().lower()
+        niche = _strip_accents(query.strip().lower())
 
     matched_tags: list[tuple[str, str]] = []
     for keyword, tags in CATEGORY_TO_OSM_TAGS.items():
@@ -107,6 +206,24 @@ def parse_query_location_and_tags(query: str) -> tuple[str, str | None, list[tup
         matched_tags = [("office", "company"), ("shop", "yes")]
 
     return city, state, matched_tags
+
+
+def split_bbox(
+    bbox: tuple[str, str, str, str] | tuple[float, float, float, float],
+    parts: int = 2,
+) -> list[tuple[str, str, str, str]]:
+    """Divide uma bounding box (south, west, north, east) em fatias para evitar timeout na Overpass."""
+    south, west, north, east = map(float, bbox)
+    if parts <= 1 or not all(math.isfinite(v) for v in (south, west, north, east)) or south >= north:
+        return [(str(south), str(west), str(north), str(east))]
+
+    height = (north - south) / parts
+    slices: list[tuple[str, str, str, str]] = []
+    for idx in range(parts):
+        s_i = south + idx * height
+        n_i = north if idx == parts - 1 else south + (idx + 1) * height
+        slices.append((f"{s_i:.6f}", f"{west:.6f}", f"{n_i:.6f}", f"{east:.6f}"))
+    return slices
 
 
 def _resolve_city_bbox(
@@ -139,7 +256,10 @@ def _build_overpass_ql(
     tags: list[tuple[str, str]],
     limit: int,
     bbox: tuple[str, str, str, str] | None = None,
+    prospecting_mode: str = "corporate",
 ) -> str:
+    """Monta consulta Overpass QL. No modo 'local', inclui negócios sem website (foco em sem_site)."""
+    is_local = (prospecting_mode or "corporate").strip().lower() == "local"
     filter_lines: list[str] = []
     if bbox:
         s, w, n, e = bbox
@@ -152,17 +272,49 @@ def _build_overpass_ql(
 
     for k, v in tags:
         base = f'nwr["{k}"="{v}"]' if v != "yes" else f'nwr["{k}"]'
-        filter_lines.append(f'  {base}["website"]{loc};')
-        filter_lines.append(f'  {base}["contact:website"]{loc};')
+        if is_local:
+            filter_lines.append(f'  {base}["name"]{loc};')
+        else:
+            filter_lines.append(f'  {base}["website"]{loc};')
+            filter_lines.append(f'  {base}["contact:website"]{loc};')
 
     filters = "\n".join(filter_lines)
+    # No modo local pedimos folga (até 2x ou +25) para priorizar negócios com telefone/contato sem cortar bons leads
+    query_limit = max(1, limit) if not is_local else max(limit, min(limit * 2, limit + 50))
     return f"""
 [out:json][timeout:30];
 {header_area}(
 {filters}
 );
-out center {max(1, limit)};
+out center tags {query_limit};
 """.strip()
+
+
+def _normalize_social_tag(raw_value: str | None, platform: str) -> str | None:
+    if not raw_value or not isinstance(raw_value, str):
+        return None
+    val = raw_value.strip()
+    if not val:
+        return None
+    if val.lower().startswith(("http://", "https://")):
+        return val
+    handle = val.lstrip("@/")
+    if not handle:
+        return None
+    if platform == "instagram":
+        return f"https://instagram.com/{handle}"
+    if platform == "facebook":
+        return f"https://facebook.com/{handle}"
+    return val
+
+
+def _extract_osm_coords(el: dict[str, Any]) -> tuple[float | None, float | None]:
+    if "lat" in el and "lon" in el:
+        return el.get("lat"), el.get("lon")
+    center = el.get("center")
+    if isinstance(center, dict):
+        return center.get("lat"), center.get("lon")
+    return None, None
 
 
 def _normalize_overpass_element(
@@ -173,20 +325,48 @@ def _normalize_overpass_element(
     if not name:
         return None
 
-    website = tags.get("website") or tags.get("contact:website")
-    phone = tags.get("phone") or tags.get("contact:phone") or tags.get("contact:mobile")
+    website = tags.get("website") or tags.get("contact:website") or tags.get("url")
+    osm_whatsapp = tags.get("contact:whatsapp") or tags.get("whatsapp")
+    phone = (
+        tags.get("phone")
+        or tags.get("contact:phone")
+        or tags.get("contact:mobile")
+        or osm_whatsapp
+    )
     email = tags.get("email") or tags.get("contact:email")
-    category = (
+    osm_instagram = _normalize_social_tag(
+        tags.get("contact:instagram") or tags.get("instagram"),
+        platform="instagram",
+    )
+    osm_facebook = _normalize_social_tag(
+        tags.get("contact:facebook") or tags.get("facebook"),
+        platform="facebook",
+    )
+
+    raw_category = (
         tags.get("amenity")
+        or tags.get("healthcare")
         or tags.get("office")
         or tags.get("shop")
         or tags.get("craft")
         or tags.get("leisure")
         or tags.get("tourism")
+        or tags.get("industrial")
+        or tags.get("man_made")
     )
-    street = tags.get("addr:street") or ""
-    number = tags.get("addr:housenumber") or ""
-    full_address = f"{street}, {number}".strip(", ") if (street or number) else None
+    category = humanize_osm_category(raw_category)
+
+    street = (tags.get("addr:street") or "").strip()
+    number = (tags.get("addr:housenumber") or "").strip()
+    suburb = (tags.get("addr:suburb") or "").strip()
+    addr_parts: list[str] = []
+    if street:
+        addr_parts.append(f"{street}, {number}" if number else street)
+    if suburb:
+        addr_parts.append(suburb)
+    full_address = " - ".join(addr_parts) if addr_parts else None
+
+    lat, lon = _extract_osm_coords(el)
 
     return {
         "company_name": name,
@@ -195,11 +375,16 @@ def _normalize_overpass_element(
         "city": tags.get("addr:city") or default_city,
         "state": tags.get("addr:state") or default_state,
         "phone": phone,
+        "osm_whatsapp": osm_whatsapp,
+        "osm_instagram": osm_instagram,
+        "osm_facebook": osm_facebook,
         "full_address": full_address,
         "rating": None,
         "reviews": None,
         "place_id": f"osm_{el.get('type', 'node')}_{el.get('id')}",
         "maps_email": email,
+        "lat": lat,
+        "lon": lon,
     }
 
 
@@ -210,6 +395,7 @@ def _extract_outscraper(
     api_key: str,
     cache: PipelineCache | None,
     timeout: int,
+    prospecting_mode: str = "corporate",
 ) -> pd.DataFrame:
     url = "https://api.app.outscraper.com/maps/search-v3"
     headers = {"X-API-KEY": api_key}
@@ -217,7 +403,7 @@ def _extract_outscraper(
 
     for query in queries:
         if cache is not None:
-            cached = cache.get_extraction(query, limit_per_query, source="outscraper")
+            cached = cache.get_extraction(query, limit_per_query, source="outscraper", mode=prospecting_mode)
             if cached is not None:
                 logger.info("Cache hit Outscraper para '%s' (%d registros).", query, len(cached))
                 extracted.extend(cached)
@@ -247,7 +433,7 @@ def _extract_outscraper(
                     query_records.append(_normalize_outscraper_item(item))
 
         if cache is not None:
-            cache.set_extraction(query, limit_per_query, query_records, source="outscraper")
+            cache.set_extraction(query, limit_per_query, query_records, source="outscraper", mode=prospecting_mode)
 
         extracted.extend(query_records)
 
@@ -256,65 +442,114 @@ def _extract_outscraper(
     return df
 
 
+def _query_overpass_mirrors(
+    ql: str,
+    session: requests.Session,
+    timeout: int,
+) -> list[dict[str, Any]] | None:
+    """Consulta mirrors da Overpass verificando HTTP, JSON e campo 'remark' (timeouts silenciosos)."""
+    last_exc: Exception | str | None = None
+    for overpass_url in OVERPASS_URLS:
+        try:
+            response = session.post(
+                overpass_url,
+                data={"data": ql},
+                headers=OSM_HEADERS,
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict):
+                last_exc = "Resposta JSON inesperada da Overpass"
+                continue
+            remark = payload.get("remark")
+            elements = payload.get("elements", [])
+            if remark and not elements:
+                last_exc = f"Overpass remark: {remark}"
+                logger.warning("Endpoint Overpass (%s) retornou remark sem dados: %s", overpass_url, remark)
+                continue
+            if remark:
+                logger.warning("Overpass (%s) concluiu com aviso: %s", overpass_url, remark)
+            if isinstance(elements, list):
+                return elements
+        except (requests.RequestException, ValueError) as exc:
+            last_exc = exc
+            logger.warning("Falha no endpoint Overpass (%s): %s", overpass_url, exc)
+
+    logger.error("Todos os mirrors Overpass falharam: %s", last_exc)
+    return None
+
+
 def _extract_overpass(
     queries: list[str],
     limit_per_query: int,
     session: requests.Session,
     cache: PipelineCache | None,
     timeout: int,
+    prospecting_mode: str = "corporate",
 ) -> pd.DataFrame:
     extracted: list[dict[str, Any]] = []
+    is_local = (prospecting_mode or "corporate").strip().lower() == "local"
 
     for query in queries:
         if cache is not None:
-            cached = cache.get_extraction(query, limit_per_query, source="overpass")
+            cached = cache.get_extraction(query, limit_per_query, source="overpass", mode=prospecting_mode)
             if cached is not None:
-                logger.info("Cache hit Overpass para '%s' (%d registros).", query, len(cached))
+                logger.info("Cache hit Overpass (%s) para '%s' (%d registros).", prospecting_mode, query, len(cached))
                 extracted.extend(cached)
                 continue
 
         city, state, tags = parse_query_location_and_tags(query)
         bbox = _resolve_city_bbox(city, state, session=session, timeout=min(timeout, 10))
-        ql = _build_overpass_ql(city, tags, limit_per_query, bbox=bbox)
+        ql = _build_overpass_ql(
+            city=city,
+            tags=tags,
+            limit=limit_per_query,
+            bbox=bbox,
+            prospecting_mode=prospecting_mode,
+        )
 
-        elements = None
-        last_exc: Exception | None = None
-        for overpass_url in OVERPASS_URLS:
-            try:
-                response = session.post(
-                    overpass_url,
-                    data={"data": ql},
-                    headers=OSM_HEADERS,
-                    timeout=timeout,
-                )
-                response.raise_for_status()
-                elements = response.json().get("elements", [])
-                break
-            except requests.RequestException as exc:
-                last_exc = exc
-                logger.warning("Falha no endpoint Overpass (%s): %s", overpass_url, exc)
-
+        elements = _query_overpass_mirrors(ql=ql, session=session, timeout=timeout)
         if elements is None:
-            logger.error("Falha ao extrair query '%s' no Overpass API: %s", query, last_exc)
             continue
 
-        query_records: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        candidates: list[dict[str, Any]] = []
         for el in elements:
             if not isinstance(el, dict):
                 continue
             record = _normalize_overpass_element(el, default_city=city, default_state=state)
-            if record is not None:
-                query_records.append(record)
-            if len(query_records) >= limit_per_query:
-                break
+            if record is None:
+                continue
+            pid = str(record.get("place_id") or "")
+            if pid and pid in seen_ids:
+                continue
+            if pid:
+                seen_ids.add(pid)
+            candidates.append(record)
+
+        # No modo local, prioriza leads que já possuem telefone/WhatsApp ou rede social/site antes de cortar no limit
+        if is_local and len(candidates) > limit_per_query:
+            candidates.sort(
+                key=lambda r: (
+                    0 if (r.get("phone") or r.get("osm_whatsapp")) else 1,
+                    0 if (not r.get("raw_website")) else 1,
+                    0 if (r.get("osm_instagram") or r.get("osm_facebook") or r.get("maps_email")) else 1,
+                )
+            )
+        query_records = candidates[:limit_per_query]
 
         if cache is not None:
-            cache.set_extraction(query, limit_per_query, query_records, source="overpass")
+            cache.set_extraction(query, limit_per_query, query_records, source="overpass", mode=prospecting_mode)
 
         extracted.extend(query_records)
 
     df = pd.DataFrame(extracted)
-    logger.info("Extração via Overpass (OpenStreetMap) concluída: %d registros brutos.", len(df))
+    logger.info(
+        "Extração via Overpass (OpenStreetMap | modo=%s) concluída: %d registros brutos.",
+        prospecting_mode,
+        len(df),
+    )
     return df
 
 
@@ -326,13 +561,15 @@ def extract_leads(
     api_key: str | None = None,
     cache: PipelineCache | None = None,
     timeout: int = 60,
+    prospecting_mode: str = "corporate",
 ) -> pd.DataFrame:
     """Extrai leads B2B reais da fonte configurada ('outscraper' ou 'overpass')."""
     if not queries:
         raise ValueError("A lista de queries não pode estar vazia.")
 
     effective_source = resolve_source(source, api_key)
-    logger.info("Iniciando extração (%s) para %d consulta(s)...", effective_source, len(queries))
+    mode = (prospecting_mode or "corporate").strip().lower()
+    logger.info("Iniciando extração (%s | modo=%s) para %d consulta(s)...", effective_source, mode, len(queries))
 
     if effective_source == "outscraper":
         assert api_key is not None
@@ -343,6 +580,7 @@ def extract_leads(
             api_key=api_key,
             cache=cache,
             timeout=timeout,
+            prospecting_mode=mode,
         )
 
     return _extract_overpass(
@@ -351,4 +589,5 @@ def extract_leads(
         session=session,
         cache=cache,
         timeout=timeout,
+        prospecting_mode=mode,
     )

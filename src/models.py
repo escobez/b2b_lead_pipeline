@@ -5,10 +5,13 @@ from dataclasses import dataclass, field
 
 @dataclass(slots=True)
 class SiteScrapeResult:
-    """Resultado da verificação de disponibilidade e raspagem HTML de um domínio."""
+    """Resultado da verificação de disponibilidade, relevância e raspagem HTML de um domínio."""
 
     is_alive: bool = False
     has_ssl: bool = False
+    site_health: str = "offline"  # 'online_relevant' | 'irrelevant_content' | 'redirected_social' | 'offline'
+    site_details: str = ""
+    redirected_social_url: str | None = None
     scraped_emails: list[str] = field(default_factory=list)
     whatsapp: str | None = None
     linkedin_url: str | None = None
@@ -20,6 +23,9 @@ class SiteScrapeResult:
         return {
             "is_alive": self.is_alive,
             "has_ssl": self.has_ssl,
+            "site_health": self.site_health,
+            "site_details": self.site_details,
+            "redirected_social_url": self.redirected_social_url,
             "scraped_emails": self.scraped_emails,
             "whatsapp": self.whatsapp,
             "linkedin_url": self.linkedin_url,

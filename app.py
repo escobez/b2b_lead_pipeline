@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from html import escape as html_escape
 from io import BytesIO
 from pathlib import Path
 import pandas as pd
@@ -100,6 +101,30 @@ def _to_excel_bytes(df: pd.DataFrame) -> bytes:
 
 def _has_value(series: pd.Series) -> pd.Series:
     return series.notna() & (series.astype(str).str.strip() != "") & (series.astype(str).str.lower() != "nan")
+
+
+def _resolve_copilot_wa_link(lead_row: dict, message: str, allow_landline: bool = False) -> tuple[str | None, str]:
+    """Retorna (url_wa, motivo) bloqueando 0800/inválidos e diferenciando fixos de celulares/WhatsApp."""
+    phone_type = str(lead_row.get("phone_type") or "").strip().lower()
+    wa_saved = str(lead_row.get("whatsapp_url") or "").strip()
+    phone_e164 = lead_row.get("phone_e164")
+
+    if phone_type in ("toll_free", "invalid"):
+        return None, "Telefone inválido ou 0800 (sem WhatsApp)"
+
+    if phone_type in ("whatsapp_confirmed", "mobile_whatsapp_likely") or wa_saved:
+        link = build_whatsapp_link(phone_e164, message)
+        if link:
+            return link, "ok"
+        if wa_saved:
+            return wa_saved, "ok"
+
+    if phone_type == "landline":
+        if allow_landline:
+            return build_whatsapp_link(phone_e164, message), "landline_override"
+        return None, "Telefone fixo (marque 'Permitir fixo' para tentar WhatsApp Business)"
+
+    return None, "Sem WhatsApp válido"
 
 
 config = PipelineConfig()
@@ -286,7 +311,11 @@ with tab_extract:
         avg_score = float(df[score_col].mean()) if score_col in df.columns else 0.0
         whatsapp_count = int(_has_value(df["whatsapp"]).sum()) if "whatsapp" in df.columns else 0
         no_site_count = (
-            int(df["digital_status"].isin(["sem_site", "apenas_agregador", "site_fora_do_ar", "site_sem_ssl"]).sum())
+            int(
+                df["digital_status"]
+                .isin(["sem_site", "apenas_agregador", "site_fora_do_ar", "site_irrelevante", "site_sem_ssl"])
+                .sum()
+            )
             if "digital_status" in df.columns
             else 0
         )
@@ -439,7 +468,16 @@ with tab_copilot:
             "groq": "Groq",
         }[p],
     )
-    allow_override_safe = cfg_col3.checkbox("Ignorar trava de horário", value=False)
+    allow_override_safe = cfg_col3.checkbox(
+        "Ignorar trava de horário",
+        value=False,
+        help="Permite envio fora do horário comercial mantendo limite diário e cooldown ativos.",
+    )
+    allow_landline_wa = cfg_col3.checkbox(
+        "Permitir fixo (WhatsApp Business)",
+        value=False,
+        help="Libera link wa.me para telefones fixos; números 0800 e inválidos continuam bloqueados.",
+    )
 
     queue_df = crm.get_next_copilot_leads(limit=50)
     if queue_df.empty:
@@ -472,29 +510,49 @@ with tab_copilot:
                     offer_pitch=offer_pitch,
                     provider=ai_provider,
                     gemini_api_key=config.gemini_api_key,
+                    gemini_model=config.gemini_model,
                     groq_api_key=config.groq_api_key,
+                    groq_model=config.groq_model,
                     ollama_url=config.ollama_url,
                     ollama_model=config.ollama_model,
                 )
                 st.session_state[msg_state_key] = gen.opening_message
                 st.session_state[fu_state_key] = gen.followup_message
                 st.session_state[prov_state_key] = gen.provider_used
+                st.session_state[f"ta_{selected_lead_id}"] = gen.opening_message
 
         left_col, right_col = st.columns([1.05, 1.35])
 
         with left_col:
             st.markdown("#### 🔍 Diagnóstico do Lead")
+            esc_company = html_escape(str(lead_row.get("company_name") or "-"))
+            esc_city = html_escape(str(lead_row.get("city") or "-"))
+            esc_state = html_escape(str(lead_row.get("state") or "-"))
+            esc_cat = html_escape(str(lead_row.get("category") or "Negócio local"))
+            esc_status = html_escape(str(lead_row.get("digital_status") or "-"))
+            esc_diag = html_escape(str(lead_row.get("commercial_diagnosis") or "-"))
+            esc_details = html_escape(str(lead_row.get("site_details") or ""))
+            esc_phone = html_escape(str(lead_row.get("phone") or "-"))
+            esc_phone_type = html_escape(str(lead_row.get("phone_type") or "invalid"))
+            esc_domain = html_escape(str(lead_row.get("domain") or "Nenhum"))
+            esc_social = html_escape(str(lead_row.get("social_url") or lead_row.get("facebook_url") or "-"))
+            esc_contact = html_escape(str(lead_row.get("contact_name") or ""))
+            esc_address = html_escape(str(lead_row.get("full_address") or ""))
+            contact_line = f"<br/><span>👤 <strong>Contato/Sócio:</strong> {esc_contact}</span>" if esc_contact else ""
+            addr_line = f"<br/><span>🗺️ <strong>Endereço:</strong> {esc_address}</span>" if esc_address else ""
+            details_line = f"<br/><span>🔎 <strong>Detalhe Web:</strong> {esc_details}</span>" if esc_details else ""
+
             st.markdown(
                 f"""
                 <div class="diag-box">
-                    <strong>{lead_row['company_name']}</strong><br/>
-                    <span>📍 {lead_row.get('city') or '-'} / {lead_row.get('state') or '-'} • 🏷️ {lead_row.get('category') or 'Negócio local'}</span><br/><br/>
-                    <span>🎯 <strong>Score de Oportunidade:</strong> {lead_row['opportunity_score']} / 100</span><br/>
-                    <span>🩺 <strong>Status Digital:</strong> <code>{lead_row['digital_status']}</code></span><br/>
-                    <span>💡 <strong>Gancho:</strong> {lead_row.get('commercial_diagnosis') or '-'}</span><br/><br/>
-                    <span>📱 <strong>Telefone:</strong> {lead_row.get('phone') or '-'} (<code>{lead_row.get('phone_type')}</code>)</span><br/>
-                    <span>🌐 <strong>Domínio:</strong> {lead_row.get('domain') or 'Nenhum'} {'(HTTPS ✅)' if lead_row.get('has_ssl') else ''}</span><br/>
-                    <span>🔗 <strong>Social:</strong> {lead_row.get('social_url') or lead_row.get('facebook_url') or '-'}</span>
+                    <strong>{esc_company}</strong><br/>
+                    <span>📍 {esc_city} / {esc_state} • 🏷️ {esc_cat}</span>{contact_line}{addr_line}<br/><br/>
+                    <span>🎯 <strong>Score de Oportunidade:</strong> {int(lead_row['opportunity_score'])} / 100</span><br/>
+                    <span>🩺 <strong>Status Digital:</strong> <code>{esc_status}</code></span><br/>
+                    <span>💡 <strong>Gancho:</strong> {esc_diag}</span>{details_line}<br/><br/>
+                    <span>📱 <strong>Telefone:</strong> {esc_phone} (<code>{esc_phone_type}</code>)</span><br/>
+                    <span>🌐 <strong>Domínio:</strong> {esc_domain} {'(HTTPS ✅)' if lead_row.get('has_ssl') else ''}</span><br/>
+                    <span>🔗 <strong>Social:</strong> {esc_social}</span>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -506,11 +564,13 @@ with tab_copilot:
 
         with right_col:
             st.markdown(f"#### ✍️ Mensagem Pronta (`provedor: {st.session_state[prov_state_key]}`)")
+            ta_key = f"ta_{selected_lead_id}"
+            if ta_key not in st.session_state:
+                st.session_state[ta_key] = st.session_state[msg_state_key]
             edited_msg = st.text_area(
                 "Mensagem de 1º Contato (edite se quiser)",
-                value=st.session_state[msg_state_key],
                 height=150,
-                key=f"ta_{selected_lead_id}",
+                key=ta_key,
             )
             st.session_state[msg_state_key] = edited_msg
 
@@ -521,23 +581,34 @@ with tab_copilot:
                     offer_pitch=offer_pitch,
                     provider=ai_provider,
                     gemini_api_key=config.gemini_api_key,
+                    gemini_model=config.gemini_model,
                     groq_api_key=config.groq_api_key,
+                    groq_model=config.groq_model,
                     ollama_url=config.ollama_url,
                     ollama_model=config.ollama_model,
                 )
                 st.session_state[msg_state_key] = gen.opening_message
                 st.session_state[fu_state_key] = gen.followup_message
                 st.session_state[prov_state_key] = gen.provider_used
+                st.session_state[ta_key] = gen.opening_message
                 crm.save_lead_messages(int(selected_lead_id), gen.opening_message, gen.followup_message)
                 st.rerun()
 
-            wa_link = build_whatsapp_link(lead_row.get("phone_e164"), edited_msg)
-            can_dispatch = safe_status.can_send or (allow_override_safe and safe_status.remaining_today > 0)
+            wa_link, wa_reason = _resolve_copilot_wa_link(
+                lead_row, edited_msg, allow_landline=allow_landline_wa
+            )
+            # Override de horário comercial mantém limite diário e cooldown sempre ativos
+            can_dispatch = safe_status.can_send or (
+                allow_override_safe
+                and safe_status.remaining_today > 0
+                and safe_status.cooldown_remaining_sec == 0
+            )
 
             if wa_link and can_dispatch:
-                b2.link_button("📲 Abrir no WhatsApp", wa_link, use_container_width=True, type="primary")
+                btn_label = "📲 Abrir no WhatsApp (Fixo)" if wa_reason == "landline_override" else "📲 Abrir no WhatsApp"
+                b2.link_button(btn_label, wa_link, use_container_width=True, type="primary")
             elif not wa_link:
-                b2.button("Sem WhatsApp válido", disabled=True, use_container_width=True)
+                b2.button(wa_reason[:34], disabled=True, use_container_width=True, help=wa_reason)
             else:
                 b2.button("🔒 Bloqueado (Modo Seguro)", disabled=True, use_container_width=True)
 
@@ -547,6 +618,7 @@ with tab_copilot:
                     message_text=edited_msg,
                     provider_used=st.session_state[prov_state_key],
                     followup_hours=int(followup_hours),
+                    max_followups=config.default_max_followups,
                 )
                 st.success(f"'{lead_row['company_name']}' movido para Contatado! Follow-up agendado em {followup_hours}h.")
                 st.rerun()
@@ -624,9 +696,20 @@ with tab_followup:
                         key=f"fu_ta_{fid}",
                     )
                     fb1, fb2 = st.columns(2)
-                    fu_wa = build_whatsapp_link(frow.get("phone_e164"), fu_text)
-                    if fu_wa:
+                    fu_wa, fu_reason = _resolve_copilot_wa_link(
+                        frow.to_dict(), fu_text, allow_landline=allow_landline_wa
+                    )
+                    can_dispatch_fu = safe_status.can_send or (
+                        allow_override_safe
+                        and safe_status.remaining_today > 0
+                        and safe_status.cooldown_remaining_sec == 0
+                    )
+                    if fu_wa and can_dispatch_fu:
                         fb1.link_button("📲 Enviar Follow-up no WhatsApp", fu_wa, use_container_width=True, type="primary")
+                    elif not fu_wa:
+                        fb1.button(fu_reason[:34], disabled=True, use_container_width=True, help=fu_reason)
+                    else:
+                        fb1.button("🔒 Bloqueado (Modo Seguro)", disabled=True, use_container_width=True)
                     if fb2.button("✅ Registrar Follow-up", key=f"fu_done_{fid}", use_container_width=True):
                         crm.mark_contacted(
                             lead_id=fid,
@@ -634,6 +717,7 @@ with tab_followup:
                             provider_used="followup",
                             followup_hours=int(followup_hours),
                             is_followup=True,
+                            max_followups=config.default_max_followups,
                         )
                         st.rerun()
 

@@ -55,6 +55,8 @@ class ThreadLocalSessionFactory:
         self._backoff_factor = backoff_factor
         self._pool_maxsize = pool_maxsize
         self._local = threading.local()
+        self._lock = threading.Lock()
+        self._sessions: list[requests.Session] = []
 
     def get_session(self) -> requests.Session:
         """Retorna a sessão vinculada à thread atual, criando-a se necessário."""
@@ -66,7 +68,27 @@ class ThreadLocalSessionFactory:
                 pool_maxsize=self._pool_maxsize,
             )
             self._local.session = session
+            with self._lock:
+                self._sessions.append(session)
         return session
+
+    def close_all(self) -> None:
+        """Fecha todas as sessões abertas nas threads para evitar vazamento de sockets."""
+        with self._lock:
+            sessions = list(self._sessions)
+            self._sessions.clear()
+        for session in sessions:
+            try:
+                session.close()
+            except Exception:
+                pass
+        self._local = threading.local()
+
+    def __enter__(self) -> "ThreadLocalSessionFactory":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close_all()
 
 
 class RateLimiter:

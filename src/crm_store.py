@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import re
 import sqlite3
+import unicodedata
 from typing import Any
 import pandas as pd
 
@@ -25,18 +26,44 @@ CRM_STATUS_LABELS: dict[str, str] = {
     "descartado": "Descartado",
 }
 
+_MERGEABLE_TEXT_FIELDS: tuple[str, ...] = (
+    "place_id",
+    "category",
+    "city",
+    "state",
+    "full_address",
+    "domain",
+    "raw_website",
+    "phone",
+    "phone_e164",
+    "whatsapp_url",
+    "email",
+    "cnpj",
+    "razao_social",
+    "cnae",
+    "contact_name",
+    "contact_title",
+    "social_url",
+    "facebook_url",
+    "site_health",
+    "site_details",
+)
+
 
 def _norm_key(val: Any) -> str:
+    """Normaliza chaves de deduplicação removendo acentos (NFKD) e pontuação."""
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return ""
-    return re.sub(r"[^a-z0-9]+", "", str(val).strip().lower())
+    decomposed = unicodedata.normalize("NFKD", str(val).strip().lower())
+    ascii_text = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", "", ascii_text)
 
 
 def _safe_str(val: Any) -> str:
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return ""
     text = str(val).strip()
-    return "" if text.lower() == "nan" else text
+    return "" if text.lower() in ("nan", "none") else text
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -46,6 +73,24 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return int(float(val))
     except (TypeError, ValueError):
         return default
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _compose_contact_name(row: Any) -> str:
+    existing = _safe_str(row.get("contact_name"))
+    if existing:
+        return existing
+    first = _safe_str(row.get("first_name"))
+    last = _safe_str(row.get("last_name"))
+    return f"{first} {last}".strip()
 
 
 class CRMStore:
@@ -59,6 +104,7 @@ class CRMStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
     def _init_tables(self) -> None:
@@ -68,11 +114,13 @@ class CRMStore:
                 """
                 CREATE TABLE IF NOT EXISTS leads (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    place_id TEXT DEFAULT '',
                     dedup_key TEXT,
                     company_name TEXT NOT NULL,
                     category TEXT DEFAULT '',
                     city TEXT DEFAULT '',
                     state TEXT DEFAULT '',
+                    full_address TEXT DEFAULT '',
                     domain TEXT DEFAULT '',
                     raw_website TEXT DEFAULT '',
                     phone TEXT DEFAULT '',
@@ -81,17 +129,28 @@ class CRMStore:
                     whatsapp_url TEXT DEFAULT '',
                     email TEXT DEFAULT '',
                     cnpj TEXT DEFAULT '',
+                    razao_social TEXT DEFAULT '',
+                    cnae TEXT DEFAULT '',
+                    contact_name TEXT DEFAULT '',
+                    contact_title TEXT DEFAULT '',
                     social_url TEXT DEFAULT '',
                     facebook_url TEXT DEFAULT '',
                     has_ssl INTEGER DEFAULT 0,
+                    site_health TEXT DEFAULT '',
+                    site_details TEXT DEFAULT '',
                     digital_status TEXT DEFAULT 'sem_site',
                     commercial_diagnosis TEXT DEFAULT '',
                     opportunity_score INTEGER DEFAULT 0,
                     lead_score INTEGER DEFAULT 0,
+                    rating REAL,
+                    reviews INTEGER,
+                    lat REAL,
+                    lon REAL,
                     status TEXT DEFAULT 'pronto',
                     campaign_name TEXT DEFAULT 'geral',
                     opening_message TEXT DEFAULT '',
                     followup_message TEXT DEFAULT '',
+                    followup_count INTEGER DEFAULT 0,
                     last_contacted_at TEXT,
                     followup_due_at TEXT,
                     notes TEXT DEFAULT '',
@@ -100,6 +159,8 @@ class CRMStore:
                 )
                 """
             )
+            self._ensure_columns(conn)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_place_id ON leads(place_id);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_phone_e164 ON leads(phone_e164);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_domain ON leads(domain);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_cnpj ON leads(cnpj);")
@@ -121,15 +182,44 @@ class CRMStore:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_events_created_at ON outreach_events(created_at);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_events_lead_id ON outreach_events(lead_id);")
+
+    @staticmethod
+    def _ensure_columns(conn: sqlite3.Connection) -> None:
+        """Migração segura automática de bancos crm.db criados em versões anteriores."""
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(leads)").fetchall()}
+        migrations = (
+            ("place_id", "TEXT DEFAULT ''"),
+            ("full_address", "TEXT DEFAULT ''"),
+            ("razao_social", "TEXT DEFAULT ''"),
+            ("cnae", "TEXT DEFAULT ''"),
+            ("contact_name", "TEXT DEFAULT ''"),
+            ("contact_title", "TEXT DEFAULT ''"),
+            ("site_health", "TEXT DEFAULT ''"),
+            ("site_details", "TEXT DEFAULT ''"),
+            ("rating", "REAL"),
+            ("reviews", "INTEGER"),
+            ("lat", "REAL"),
+            ("lon", "REAL"),
+            ("followup_count", "INTEGER DEFAULT 0"),
+        )
+        for col_name, col_def in migrations:
+            if col_name not in existing:
+                conn.execute(f"ALTER TABLE leads ADD COLUMN {col_name} {col_def};")
 
     def _find_duplicate_id(
         self,
         conn: sqlite3.Connection,
+        place_id: str,
         phone_e164: str,
         domain: str,
         cnpj_digits: str,
         dedup_key: str,
     ) -> int | None:
+        if place_id:
+            row = conn.execute("SELECT id FROM leads WHERE place_id = ? LIMIT 1", (place_id,)).fetchone()
+            if row:
+                return int(row["id"])
         if phone_e164:
             row = conn.execute("SELECT id FROM leads WHERE phone_e164 = ? LIMIT 1", (phone_e164,)).fetchone()
             if row:
@@ -148,8 +238,45 @@ class CRMStore:
                 return int(row["id"])
         return None
 
+    def _merge_missing_fields(
+        self,
+        conn: sqlite3.Connection,
+        lead_id: int,
+        incoming: dict[str, Any],
+        now_iso: str,
+    ) -> None:
+        """Enriquece campos vazios de um lead já existente sem alterar status, notas ou histórico."""
+        current = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
+        if not current:
+            return
+
+        updates: dict[str, Any] = {}
+        for field_name in _MERGEABLE_TEXT_FIELDS:
+            cur_val = _safe_str(current[field_name])
+            new_val = _safe_str(incoming.get(field_name))
+            if not cur_val and new_val:
+                updates[field_name] = new_val
+
+        # Atualiza phone_type se antes era invalid/landline e agora veio whatsapp_confirmed/mobile
+        if incoming.get("whatsapp_url") and not _safe_str(current["whatsapp_url"]):
+            updates["phone_type"] = incoming.get("phone_type") or "whatsapp_confirmed"
+
+        # Atualiza scores se a nova coleta trouxe dados mais completos
+        for score_col in ("opportunity_score", "lead_score"):
+            new_score = _safe_int(incoming.get(score_col), 0)
+            if new_score > _safe_int(current[score_col], 0):
+                updates[score_col] = new_score
+
+        if not updates:
+            return
+
+        updates["updated_at"] = now_iso
+        assignments = ", ".join(f"{col} = ?" for col in updates)
+        values = list(updates.values()) + [lead_id]
+        conn.execute(f"UPDATE leads SET {assignments} WHERE id = ?", values)
+
     def upsert_leads_from_df(self, df: pd.DataFrame, campaign_name: str = "geral") -> dict[str, int]:
-        """Insere novos leads no Mini-CRM bloqueando duplicados entre campanhas."""
+        """Insere novos leads no Mini-CRM bloqueando duplicados e enriquecendo lacunas sem perda."""
         if df.empty:
             return {"inserted": 0, "duplicates_blocked": 0}
 
@@ -162,45 +289,99 @@ class CRMStore:
                 company_name = _safe_str(row.get("company_name")) or "Sem nome"
                 city = _safe_str(row.get("city"))
                 dedup_key = f"{_norm_key(company_name)}::{_norm_key(city)}" if _norm_key(company_name) else ""
+                place_id = _safe_str(row.get("place_id"))
                 phone_e164 = _safe_str(row.get("phone_e164"))
                 domain = _safe_str(row.get("domain")).lower()
                 cnpj_digits = re.sub(r"\D", "", _safe_str(row.get("cnpj")))
 
-                existing_id = self._find_duplicate_id(conn, phone_e164, domain, cnpj_digits, dedup_key)
+                incoming_payload = {
+                    "place_id": place_id,
+                    "category": _safe_str(row.get("category")),
+                    "city": city,
+                    "state": _safe_str(row.get("state")),
+                    "full_address": _safe_str(row.get("full_address")),
+                    "domain": domain,
+                    "raw_website": _safe_str(row.get("raw_website")),
+                    "phone": _safe_str(row.get("phone")),
+                    "phone_e164": phone_e164,
+                    "phone_type": _safe_str(row.get("phone_type")) or "invalid",
+                    "whatsapp_url": _safe_str(row.get("whatsapp")),
+                    "email": _safe_str(row.get("email")),
+                    "cnpj": cnpj_digits,
+                    "razao_social": _safe_str(row.get("razao_social")),
+                    "cnae": _safe_str(row.get("cnae")),
+                    "contact_name": _compose_contact_name(row),
+                    "contact_title": _safe_str(row.get("title") or row.get("contact_title")),
+                    "social_url": _safe_str(row.get("social_url")),
+                    "facebook_url": _safe_str(row.get("facebook_url")),
+                    "site_health": _safe_str(row.get("site_health")),
+                    "site_details": _safe_str(row.get("site_details")),
+                    "opportunity_score": _safe_int(row.get("opportunity_score"), 0),
+                    "lead_score": _safe_int(row.get("lead_score"), 0),
+                }
+
+                existing_id = self._find_duplicate_id(
+                    conn, place_id, phone_e164, domain, cnpj_digits, dedup_key
+                )
                 if existing_id is not None:
+                    self._merge_missing_fields(conn, existing_id, incoming_payload, now_iso)
                     duplicates_blocked += 1
                     continue
+
+                reviews_raw = _safe_float(row.get("reviews"))
+                reviews_int = int(reviews_raw) if reviews_raw is not None else None
 
                 conn.execute(
                     """
                     INSERT INTO leads (
-                        dedup_key, company_name, category, city, state, domain, raw_website,
-                        phone, phone_e164, phone_type, whatsapp_url, email, cnpj,
-                        social_url, facebook_url, has_ssl, digital_status, commercial_diagnosis,
-                        opportunity_score, lead_score, status, campaign_name, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pronto', ?, ?, ?)
+                        place_id, dedup_key, company_name, category, city, state, full_address,
+                        domain, raw_website, phone, phone_e164, phone_type, whatsapp_url, email,
+                        cnpj, razao_social, cnae, contact_name, contact_title,
+                        social_url, facebook_url, has_ssl, site_health, site_details,
+                        digital_status, commercial_diagnosis, opportunity_score, lead_score,
+                        rating, reviews, lat, lon, status, campaign_name, created_at, updated_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?, ?, 'pronto', ?, ?, ?
+                    )
                     """,
                     (
+                        place_id,
                         dedup_key,
                         company_name,
-                        _safe_str(row.get("category")),
+                        incoming_payload["category"],
                         city,
-                        _safe_str(row.get("state")),
+                        incoming_payload["state"],
+                        incoming_payload["full_address"],
                         domain,
-                        _safe_str(row.get("raw_website")),
-                        _safe_str(row.get("phone")),
+                        incoming_payload["raw_website"],
+                        incoming_payload["phone"],
                         phone_e164,
-                        _safe_str(row.get("phone_type")) or "invalid",
-                        _safe_str(row.get("whatsapp")),
-                        _safe_str(row.get("email")),
+                        incoming_payload["phone_type"],
+                        incoming_payload["whatsapp_url"],
+                        incoming_payload["email"],
                         cnpj_digits,
-                        _safe_str(row.get("social_url")),
-                        _safe_str(row.get("facebook_url")),
+                        incoming_payload["razao_social"],
+                        incoming_payload["cnae"],
+                        incoming_payload["contact_name"],
+                        incoming_payload["contact_title"],
+                        incoming_payload["social_url"],
+                        incoming_payload["facebook_url"],
                         int(bool(row.get("has_ssl"))) if pd.notna(row.get("has_ssl")) else 0,
+                        incoming_payload["site_health"],
+                        incoming_payload["site_details"],
                         _safe_str(row.get("digital_status")) or "sem_site",
                         _safe_str(row.get("commercial_diagnosis")),
-                        _safe_int(row.get("opportunity_score"), 0),
-                        _safe_int(row.get("lead_score"), 0),
+                        incoming_payload["opportunity_score"],
+                        incoming_payload["lead_score"],
+                        _safe_float(row.get("rating")),
+                        reviews_int,
+                        _safe_float(row.get("lat")),
+                        _safe_float(row.get("lon")),
                         campaign_name.strip() or "geral",
                         now_iso,
                         now_iso,
@@ -209,6 +390,19 @@ class CRMStore:
                 inserted += 1
 
         return {"inserted": inserted, "duplicates_blocked": duplicates_blocked}
+
+    def get_lead_by_id(self, lead_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_lead_events(self, lead_id: int) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM outreach_events WHERE lead_id = ? ORDER BY created_at DESC",
+                (lead_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def get_leads(
         self,
@@ -270,27 +464,33 @@ class CRMStore:
         provider_used: str = "spintax",
         followup_hours: int = 48,
         is_followup: bool = False,
+        max_followups: int = 2,
         now: datetime | None = None,
     ) -> None:
-        """Transição automática para 'contatado', timestamp, agendamento de follow-up e log de evento."""
+        """Transição para 'contatado', timestamp, agendamento finito de follow-up e log de evento."""
         current = now or datetime.now()
         now_iso = current.isoformat(timespec="seconds")
-        followup_iso = (current + timedelta(hours=followup_hours)).isoformat(timespec="seconds")
+        next_due_iso: str | None = (current + timedelta(hours=followup_hours)).isoformat(timespec="seconds")
         event_type = "followup" if is_followup else "first_contact"
 
         with self._connect() as conn:
             if is_followup:
+                row = conn.execute("SELECT COALESCE(followup_count, 0) AS fc FROM leads WHERE id = ?", (lead_id,)).fetchone()
+                new_count = (int(row["fc"]) if row else 0) + 1
+                if max_followups > 0 and new_count >= max_followups:
+                    next_due_iso = None
                 conn.execute(
                     """
                     UPDATE leads
                     SET status = 'contatado',
                         followup_message = ?,
+                        followup_count = ?,
                         last_contacted_at = ?,
                         followup_due_at = ?,
                         updated_at = ?
                     WHERE id = ?
                     """,
-                    (message_text, now_iso, followup_iso, now_iso, lead_id),
+                    (message_text, new_count, now_iso, next_due_iso, now_iso, lead_id),
                 )
             else:
                 conn.execute(
@@ -303,7 +503,7 @@ class CRMStore:
                         updated_at = ?
                     WHERE id = ?
                     """,
-                    (message_text, now_iso, followup_iso, now_iso, lead_id),
+                    (message_text, now_iso, next_due_iso, now_iso, lead_id),
                 )
 
             conn.execute(
@@ -337,6 +537,7 @@ class CRMStore:
             SELECT * FROM leads
             WHERE status = 'contatado'
               AND followup_due_at IS NOT NULL
+              AND followup_due_at != ''
               AND followup_due_at <= ?
             ORDER BY followup_due_at ASC, opportunity_score DESC
         """
